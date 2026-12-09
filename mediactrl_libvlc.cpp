@@ -430,12 +430,27 @@ void LibVLCEventCallBack(const libvlc_event_t* p_event, void* p_data)
 void CallLibVLCSafely(const std::function<void()>& func)
 {
 #if defined(__WINDOWS__)
-    std::thread worker(func);
-    HANDLE threadHandle = worker.native_handle();
+    // Signalled by the worker when it is done. The thread's own handle cannot be
+    // used: std::thread::native_handle() is not a HANDLE with every standard
+    // library (e.g. it is a pthread_t with libstdc++ using winpthreads).
+    HANDLE const doneEvent = ::CreateEvent(nullptr, TRUE, FALSE, nullptr);
+
+    if ( !doneEvent )
+    {
+        wxLogLastError("CreateEvent");
+        func();
+        return;
+    }
+
+    std::thread worker([&func, doneEvent]()
+    {
+        func();
+        ::SetEvent(doneEvent);
+    });
 
     for ( ;; )
     {
-        const DWORD result = ::MsgWaitForMultipleObjects(1, &threadHandle, FALSE, INFINITE, QS_SENDMESSAGE);
+        const DWORD result = ::MsgWaitForMultipleObjects(1, &doneEvent, FALSE, INFINITE, QS_SENDMESSAGE);
 
         if ( result != WAIT_OBJECT_0 + 1 )
             break; // the worker finished (or the wait failed)
@@ -446,6 +461,7 @@ void CallLibVLCSafely(const std::function<void()>& func)
     }
 
     worker.join();
+    ::CloseHandle(doneEvent);
 #elif defined(__APPLE__)
     // set by the worker, which also wakes up our run loop
     std::atomic<bool> done{false};
