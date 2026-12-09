@@ -1,0 +1,12 @@
+///////////////////////////////////////////////////////////////////////////////
+// Name:        minimal.rc
+// Purpose:     Resources of the wxLibVLCMediaBackend test application
+// Author:      PB
+// Created:     2020-09-16
+// Copyright:   (c) 2020-2026 PB
+// Licence:     MIT licence
+///////////////////////////////////////////////////////////////////////////////
+
+#include "wx/msw/wx.rc"
+
+appIcon ICON "wx/msw/std.ico"
