@@ -1,0 +1,101 @@
+name: Build with MSVS 2026
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '.github/workflows/build-msys2.yml'
+      - '.github/workflows/build-linux.yml'
+      - '.github/workflows/build-macos.yml'
+      - 'README.md'
+      - 'LICENSE'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - '.github/workflows/build-msys2.yml'
+      - '.github/workflows/build-linux.yml'
+      - '.github/workflows/build-macos.yml'
+      - 'README.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# cancel the runs for the previous pushes to a pull request,
+# runs for pushes to main are grouped by commit so none is skipped
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  WXWIN: c:\wx
+  LIBVLC_PKG_DIR: c:\libvlc
+  BUILD_DIR_PATH: build_cmake
+
+# Each run step starts with
+#   $PSNativeCommandUseErrorActionPreference = $true
+# so that a failing native command (e.g. cmake, gh, or 7z) fails the step,
+# GitHub otherwise checks only the exit code of the last command.
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # The latest release of wxWidgets is used, the official prebuilt binaries
+      # are downloaded instead of building wxWidgets.
+      - name: Install wxWidgets
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = gh api repos/wxWidgets/wxWidgets/releases/latest --jq .tag_name
+          $ver = $tag.TrimStart('v')
+          "Latest wxWidgets release: $ver"
+          mkdir ${env:WXWIN} | Out-Null
+          cd ${env:WXWIN}
+          gh release download $tag --repo wxWidgets/wxWidgets `
+            --pattern "wxWidgets-$ver-headers.7z" `
+            --pattern "wxMSW-${ver}_vc14x_x64_Dev.7z" `
+            --pattern "wxMSW-${ver}_vc14x_x64_ReleaseDLL.7z"
+          foreach ($archive in Get-ChildItem *.7z) {
+            7z x -y $archive.Name
+          }
+
+      # The latest libVLC 3 from the official VideoLAN.LibVLC.Windows NuGet package,
+      # only its x64 SDK (build/x64) is extracted.
+      - name: Install libVLC
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $index = Invoke-RestMethod https://api.nuget.org/v3-flatcontainer/videolan.libvlc.windows/index.json
+          $ver = $index.versions | Where-Object { $_ -match '^3\.[0-9.]+$' } | Select-Object -Last 1
+          "Latest libVLC 3 package: $ver"
+          mkdir ${env:LIBVLC_PKG_DIR} | Out-Null
+          cd ${env:LIBVLC_PKG_DIR}
+          $pkg = "videolan.libvlc.windows.$ver.nupkg"
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/videolan.libvlc.windows/$ver/$pkg" -OutFile $pkg
+          7z x -y $pkg "build/x64/*" | Out-Null
+          if (-not (Test-Path build\x64\include\vlc\vlc.h)) { throw "The libVLC SDK was not found in the package." }
+
+      - name: Configure
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -G "Visual Studio 18 2026" -A x64 -T v145 -B ${env:BUILD_DIR_PATH} `
+            "-DwxWidgets_ROOT_DIR=${env:WXWIN}" `
+            "-DlibVLC_ROOT=${env:LIBVLC_PKG_DIR}\build"
+
+      # The prebuilt wxWidgets DLLs are release only. The build also copies the libVLC
+      # runtime next to the application and generates the libVLC plugin cache there.
+      - name: Build
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --build ${env:BUILD_DIR_PATH} --config Release
+          $cache = "${env:BUILD_DIR_PATH}\Release\plugins\plugins.dat"
+          if (-not (Test-Path $cache)) { throw "The libVLC plugin cache was not generated." }
+          "libVLC plugin cache: $((Get-Item $cache).Length) bytes"
