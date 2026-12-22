@@ -9,11 +9,18 @@
 
 #include <wx/wx.h>
 #include "libvlc-frame.h"
+#include "mediactrl_libvlc.h"
 
 
 class MyApp : public wxApp
 {
 public:
+    MyApp()
+    {
+        // the libVLC backend needs X11 on Linux
+        wxLibVLCUseX11();
+    }
+
     bool OnInit() override
     {
         // used by wxConfig to store the recent media list

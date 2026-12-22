@@ -11,6 +11,7 @@
 #   libVLC_ROOT / LIBVLC_ROOT   CMake variable or environment variable
 #   vlcLIB_DIR                  environment variable (set by !cmake-*.bat)
 #   VLC_SDK_DIR                 CMake variable
+#   pkg-config                  on Linux and other Unix systems
 #
 # The root may be either a directory containing include/ and the .lib directly,
 # or a NuGet-style layout with per-architecture subdirectories (x64, x86, arm64),
@@ -61,14 +62,21 @@ foreach(_r IN LISTS _vlc_roots)
   list(APPEND _vlc_hints "${_r}/${_vlc_plat}" "${_r}" "${_r}/sdk")
 endforeach()
 
+if(UNIX AND NOT APPLE)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(_vlc_pc QUIET libvlc)
+  endif()
+endif()
+
 find_path(libVLC_INCLUDE_DIR
   NAMES vlc/vlc.h
-  HINTS ${_vlc_hints}
+  HINTS ${_vlc_hints} ${_vlc_pc_INCLUDEDIR} ${_vlc_pc_INCLUDE_DIRS}
   PATH_SUFFIXES include)
 
 find_library(libVLC_LIBRARY
   NAMES libvlc vlc
-  HINTS ${_vlc_hints}
+  HINTS ${_vlc_hints} ${_vlc_pc_LIBDIR} ${_vlc_pc_LIBRARY_DIRS}
   PATH_SUFFIXES lib .)
 
 # Windows only: the folder with the DLLs and plugins/, to copy next to the application

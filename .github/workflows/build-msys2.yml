@@ -32,7 +32,7 @@ concurrency:
 
 env:
   # the latest wxWidgets version available as MSYS2 package
-  wxMSW_VER: 3.3
+  wxMSW_VER: 3.4
   BUILD_DIR_PATH: build_cmake
 
 jobs:

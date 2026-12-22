@@ -27,6 +27,14 @@
 // when the backend is left out with wxUSE_MEDIACTRL_LIBVLC=0.
 wxDECLARE_EXPORTED_EVENT(WXDLLIMPEXP_LIBVLC, wxEVT_MEDIA_LOAD_FAILED, wxMediaEvent);
 
+// Call it in the constructor of your wxApp (later is too late), so that the
+// backend works also for users with a Wayland desktop: libVLC 3 can show the video
+// only in an X11 window. Makes GTK or Qt use X11 (i.e. XWayland there) by setting
+// GDK_BACKEND or QT_QPA_PLATFORM, unless it is already set or there is no X server.
+// Programs started by the application inherit the variable.
+// Does nothing on Windows and macOS and when the backend is left out.
+WXDLLIMPEXP_LIBVLC void wxLibVLCUseX11();
+
 #endif // wxUSE_MEDIACTRL
 
 #endif // MEDIACTRL_LIBVLC_H

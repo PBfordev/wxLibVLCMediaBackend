@@ -129,7 +129,14 @@ LibVLCFrame::LibVLCFrame(wxWindow* parent, const wxString& title)
 
     m_updatePositionInfoTimer.Bind(wxEVT_TIMER, &LibVLCFrame::OnUpdatePositionInfo, this);
 
+#ifdef __WXQT__
+    // wxQt never sends wxEVT_CHAR_HOOK. Instead, Qt passes the keys a control
+    // does not use to its parents, up to the frame. The log uses Space to scroll.
+    Bind(wxEVT_KEY_DOWN, &LibVLCFrame::OnCharHook, this);
+    m_logCtrl->Bind(wxEVT_KEY_DOWN, &LibVLCFrame::OnCharHook, this);
+#else
     Bind(wxEVT_CHAR_HOOK, &LibVLCFrame::OnCharHook, this);
+#endif
 
     DragAcceptFiles(true);
     Bind(wxEVT_DROP_FILES, &LibVLCFrame::OnDropFiles, this);
@@ -220,6 +227,20 @@ void LibVLCFrame::CreateMenuBar()
     menuBar->Append(backendMenu, "&Backend");
     menuBar->Append(helpMenu, "&Help");
     SetMenuBar(menuBar);
+
+    // GTK does not take a letter without modifiers as a menu accelerator (see
+    // gtk_accelerator_valid()), so "S" and "M" from the menu would do nothing
+    // there. The frame's own accelerators work the same with all ports but wxQt:
+    // Qt takes the letters from the menu, and a key assigned twice is ambiguous
+    // for it and does nothing.
+#ifndef __WXQT__
+    wxAcceleratorEntry accels[] =
+    {
+        { wxACCEL_NORMAL, 'S', ID_STOP },
+        { wxACCEL_NORMAL, 'M', ID_MUTE },
+    };
+    SetAcceleratorTable(wxAcceleratorTable(WXSIZEOF(accels), accels));
+#endif // !__WXQT__
 
     Bind(wxEVT_MENU, &LibVLCFrame::OnFileOpen, this, wxID_OPEN);
     Bind(wxEVT_MENU, &LibVLCFrame::OnURIOpen, this, ID_OPEN_URI);
@@ -1459,9 +1480,10 @@ void LibVLCFrame::OnMediaLoadFailed(wxMediaEvent&)
 void LibVLCFrame::OnCharHook(wxKeyEvent& evt)
 {
     // Space toggles playback, except when a button has focus:
-    // there it must keep pressing the button
+    // there it must keep pressing the button. Not wxDynamicCast(): wxAnyButton
+    // has no wxRTTI of its own, the check would match any wxControl.
     if ( evt.GetKeyCode() == WXK_SPACE && evt.GetModifiers() == wxMOD_NONE
-         && !wxDynamicCast(FindFocus(), wxAnyButton) )
+         && !dynamic_cast<wxAnyButton*>(FindFocus()) )
     {
         wxCommandEvent dummy;
         OnPlayPause(dummy);

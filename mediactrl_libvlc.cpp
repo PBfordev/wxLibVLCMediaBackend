@@ -32,17 +32,37 @@
 
 #include "wx/mediactrl.h"
 
+#include "wx/utils.h"
+
 #include "mediactrl_libvlc.h"
 
 // Defined even when the backend is left out, so that the application's code
 // binding it still links.
 wxDEFINE_EVENT(wxEVT_MEDIA_LOAD_FAILED, wxMediaEvent);
 
+void wxLibVLCUseX11()
+{
+#if wxUSE_MEDIACTRL_LIBVLC && !defined(__WINDOWS__) && !defined(__APPLE__)
+  #if defined(__WXGTK__)
+    const wxString name("GDK_BACKEND"), value("x11");
+  #elif defined(__WXQT__)
+    const wxString name("QT_QPA_PLATFORM"), value("xcb");
+  #endif
+  #if defined(__WXGTK__) || defined(__WXQT__)
+    // Without an X server, the toolkit could not even start: leave its choice
+    // alone then, CreateControl() reports the error.
+    if ( !wxGetEnv(name, nullptr) && wxGetEnv("DISPLAY", nullptr) )
+        wxSetEnv(name, value);
+  #endif
+#endif
+}
+
 #endif // wxUSE_MEDIACTRL
 
 #if wxUSE_MEDIACTRL && wxUSE_MEDIACTRL_LIBVLC
 
 #ifndef WX_PRECOMP
+    #include "wx/app.h"
     #include "wx/log.h"
 #endif
 
@@ -50,7 +70,9 @@ wxDEFINE_EVENT(wxEVT_MEDIA_LOAD_FAILED, wxMediaEvent);
 #include "wx/module.h"
 
 #include <chrono>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <thread>
@@ -67,13 +89,27 @@ wxDEFINE_EVENT(wxEVT_MEDIA_LOAD_FAILED, wxMediaEvent);
 #endif
 
 
+#if defined(__WXGTK__) && defined(__APPLE__)
+    #error "wxLibVLCMediaBackend does not support wxGTK on macOS, use wxOSX"
+#endif
+
+#ifdef __WXOSX_IPHONE__
+    #error "wxLibVLCMediaBackend does not support iOS"
+#endif
+
 #ifdef __WXGTK__
     #include <gtk/gtk.h>
-    #include <gdk/gdkx.h>
+    // libVLC 3 can only draw into an X11 window, see CreateControl()
+    #ifdef GDK_WINDOWING_X11
+        #include <gdk/gdkx.h>
+    #endif
 #endif
 
 #ifdef __WXQT__
     #include <QtWidgets/QWidget>
+    #if !defined(__WINDOWS__) && !defined(__APPLE__)
+        #include <QtGui/QGuiApplication>
+    #endif
 #endif
 
 #include <vlc/vlc.h>
@@ -86,6 +122,23 @@ wxDEFINE_EVENT(wxEVT_MEDIA_LOAD_FAILED, wxMediaEvent);
 //---------------------------------------------------------------------------
 
 static const char* traceMaskCtrl = "mediactrllibvlc";
+
+#if defined(__WXGTK__) && defined(GDK_WINDOWING_X11)
+namespace
+{
+
+// libVLC requires XInitThreads() before any other Xlib call in the process
+// (see libvlc_media_player_set_xwindow()), otherwise it does not use its Xlib
+// based video outputs (e.g. OpenGL). libX11 1.8+ does it itself, older
+// versions do not and neither does wxGTK (Qt 6 does). This runs before main(), so before
+// GTK opens the display.
+struct XlibThreadsInitializer
+{
+    XlibThreadsInitializer() { XInitThreads(); }
+} s_xlibThreadsInitializer;
+
+} // unnamed namespace
+#endif // __WXGTK__ && GDK_WINDOWING_X11
 #if wxUSE_LIBVLC_LOG
 static const char* traceMaskLib = "libvlc";
 #endif
@@ -172,6 +225,8 @@ public:
     void ApplyPendingVolume();
     void NoteEndReached() { m_endPending = true; }
     void NoteError() { m_errorPending = true; }
+    void NoteVolume(double volume) { m_volume = wxClip(volume, 0., 1.); }
+    void NoteAudioOutputDestroyed() { m_volumePending = true; }
     bool IsVolumePending() const { return m_volumePending; }
 
     // Sends wxEVT_MEDIA_STATECHANGED and then the given event right away. Called
@@ -188,6 +243,10 @@ public:
     }
 
     void NoteBuffering() { m_lastBufferingMs = NowMs(); }
+
+#ifdef __WXGTK__
+    void XWindowRealized();
+#endif
 
     static void Uninitialize();
 
@@ -216,12 +275,17 @@ private:
     // incremented for each loaded media and when the backend is being destroyed,
     // read on libVLC event threads
     std::atomic<unsigned>     m_loadGeneration{0};
-    // last volume set by the user
-    double                    m_volume{1.0};
+    // last volume set by the application, or by the user in the system's audio
+    // mixer; also written on libVLC event threads
+    std::atomic<double>       m_volume{1.0};
     // m_volume could not be applied yet, libVLC has no audio output at the moment;
     // see ApplyPendingVolume(). Written on the main thread, also read on libVLC
     // event threads.
-    std::atomic<bool>         m_volumePending{false};
+    // Starts true and is set again whenever libVLC destroys its audio output: a new
+    // one starts at the volume last set by any of the application's controls
+    // (DirectSound) or restored by the system's audio mixer (PulseAudio), while
+    // GetVolume() returns m_volume.
+    std::atomic<bool>         m_volumePending{true};
 
     // last rate set by the user, reported while in CallBlocking()
     double                    m_rate{1.0};
@@ -279,6 +343,8 @@ private:
 #ifdef __WXGTK__
     // our "realize" handler of the control's widget, see CreateControl()
     unsigned long             m_realizeHandler{0};
+
+    bool EnsureXWindow();
 #endif
 
     static bool InitializeLibVLC();
@@ -356,7 +422,16 @@ void LibVLCEventCallBack(const libvlc_event_t* p_event, void* p_data)
             // Also sent when libVLC creates its audio output, which it destroys
             // whenever the playback stops: the volume can be set again now.
             // -1 when the audio output is destroyed.
-            if ( p_event->u.media_player_audio_volume.volume >= 0.f && backend->IsVolumePending() )
+            if ( p_event->u.media_player_audio_volume.volume < 0.f )
+            {
+                backend->NoteAudioOutputDestroyed();
+            }
+            else if ( !backend->IsVolumePending() )
+            {
+                // may be changed also by the user in the system's audio mixer
+                backend->NoteVolume(p_event->u.media_player_audio_volume.volume);
+            }
+            else
             {
                 backend->CallAfterForCurrentMedia([backend]() {
                     backend->ApplyPendingVolume();
@@ -493,8 +568,31 @@ void LibVLCLog(void* WXUNUSED(data), int WXUNUSED(level),
     if ( !wxLog::IsAllowedTraceMask(traceMaskLib) )
         return;
 
+    // Not wxString::FormatV(): it may format with the wide CRT function
+    // (e.g. on Windows), where "%s" would take libVLC's UTF-8 char* strings
+    // for wchar_t* ones.
+    char buf[1024];
+    va_list argsCopy;
+    va_copy(argsCopy, args);
+    const int len = std::vsnprintf(buf, sizeof(buf), fmt, argsCopy);
+    va_end(argsCopy);
+    if ( len < 0 )
+        return;
+
+    wxString message;
+    if ( static_cast<size_t>(len) < sizeof(buf) )
+    {
+        message = wxString::FromUTF8(buf, len);
+    }
+    else
+    {
+        std::vector<char> longBuf(len + 1);
+        std::vsnprintf(longBuf.data(), longBuf.size(), fmt, args);
+        message = wxString::FromUTF8(longBuf.data(), len);
+    }
+
     // the message must not be used as a format string, it may contain '%'
-    wxLogTrace(traceMaskLib, "%s", wxString::FormatV(fmt, args));
+    wxLogTrace(traceMaskLib, "%s", message);
 }
 #endif // wxUSE_LIBVLC_LOG
 
@@ -513,31 +611,32 @@ void LibVLCLog(void* WXUNUSED(data), int WXUNUSED(level),
 namespace
 {
 
-// !!! never tested !!!
+// tested with wxGTK 3 (GTK 3) on X11 (XWayland), never with wxGTK 2
 void SetPlayerXWindow(GtkWidget* widget, libvlc_media_player_t* mediaPlayer)
 {
     GdkWindow* window = gtk_widget_get_window(widget);
     wxCHECK_RET(window, "The libVLC backend's widget has no GdkWindow.");
 
+#ifndef GDK_WINDOWING_X11
+    wxUnusedVar(mediaPlayer);
+#else
 #ifdef __WXGTK3__
-    // libVLC 3 can only draw into an X11 window
-    if ( !GDK_IS_X11_WINDOW(window) )
-    {
-        wxLogError(_("The libVLC media backend needs X11, run the application with GDK_BACKEND=x11."));
-        return;
-    }
+    // CreateControl() checked that the display is an X11 one
+    wxCHECK_RET(GDK_IS_X11_WINDOW(window), "The libVLC backend's widget has no X11 window.");
 #endif
 
-    gdk_flush();
+    // libVLC opens its own connection to the X server, it must see the window
+    gdk_display_flush(gtk_widget_get_display(widget));
     libvlc_media_player_set_xwindow(mediaPlayer, GDK_WINDOW_XID(window));
+#endif // GDK_WINDOWING_X11
 }
 
 } // unnamed namespace
 
 extern "C" {
-static void realize_callback(GtkWidget* widget, libvlc_media_player_t* mediaPlayer)
+static void realize_callback(GtkWidget* WXUNUSED(widget), wxLibVLCMediaBackend* backend)
 {
-    SetPlayerXWindow(widget, mediaPlayer);
+    backend->XWindowRealized();
 }
 
 } // extern "C"
@@ -557,7 +656,7 @@ wxLibVLCMediaBackend::wxLibVLCMediaBackend()
 wxLibVLCMediaBackend::~wxLibVLCMediaBackend()
 {
 #ifdef __WXGTK__
-    // the handler has a pointer to m_player
+    // the handler has a pointer to us
     if ( m_realizeHandler && m_ctrl )
         g_signal_handler_disconnect(m_ctrl->m_wxwindow, m_realizeHandler);
 #endif
@@ -581,8 +680,12 @@ wxLibVLCMediaBackend::~wxLibVLCMediaBackend()
 
     if ( m_player )
     {
+        // Not CallBlocking(): it would queue the handlers postponed meanwhile
+        // again, for a backend that no longer exists then.
         libvlc_media_player_t* player = m_player;
-        CallBlocking([player]() { libvlc_media_player_release(player); });
+        m_inBlockingCall = true;
+        CallLibVLCSafely([player]() { libvlc_media_player_release(player); });
+        m_postponedHandlers.clear();
     }
 }
 
@@ -647,6 +750,25 @@ wxString GetLibVLCErrorMessage()
     return message ? wxString::FromUTF8(message) : wxString(_("unknown error"));
 }
 
+// Returns the path in the form libVLC understands.
+wxString GetPathForLibVLC(const wxString& path)
+{
+#ifdef __WINDOWS__
+    // Unlike Windows itself, libVLC 3 takes only backslashes for separators
+    // there: it refuses "C:/dir/file" and "C:file" and makes a wrong URL from
+    // "/dir/file" and "\dir\file". A full path has none of these forms.
+    const DWORD size = ::GetFullPathNameW(path.wc_str(), 0, nullptr, nullptr);
+    if ( size )
+    {
+        std::vector<wchar_t> fullPath(size);
+        const DWORD length = ::GetFullPathNameW(path.wc_str(), size, fullPath.data(), nullptr);
+        if ( length && length < size )
+            return wxString(fullPath.data(), length);
+    }
+#endif
+    return path;
+}
+
 } // unnamed namespace
 
 bool wxLibVLCMediaBackend::CreateControl(wxControl* ctrl, wxWindow* parent,
@@ -659,11 +781,35 @@ bool wxLibVLCMediaBackend::CreateControl(wxControl* ctrl, wxWindow* parent,
 {
     // Do what can fail first: when returning false, wxMediaCtrl may try
     // another backend and the control's window must not exist yet.
-    if ( !InitializeLibVLC() )
+
+    // libVLC 3 can only draw into an X11 window (on Linux and other Unix
+    // systems), it has no way to draw into a Wayland surface of ours
+#if defined(__WXGTK__)
+  #ifdef GDK_WINDOWING_X11
+    #ifdef __WXGTK3__
+    const bool isX11 = GDK_IS_X11_DISPLAY(gtk_widget_get_display(parent->m_widget));
+    #else
+    const bool isX11 = true; // GTK 2 only supports X11 here
+    #endif
+  #else
+    const bool isX11 = false;
+  #endif
+    if ( !isX11 )
     {
-        wxLogError(_("Could not initialize libVLC."));
+        wxLogError(_("The libVLC media backend needs X11, run the application with GDK_BACKEND=x11."));
         return false;
     }
+#elif defined(__WXQT__) && !defined(__WINDOWS__) && !defined(__APPLE__)
+    if ( QGuiApplication::platformName() != QLatin1String("xcb") )
+    {
+        wxLogError(_("The libVLC media backend needs X11, run the application with QT_QPA_PLATFORM=xcb."));
+        return false;
+    }
+#endif
+
+    // logs the reason itself
+    if ( !InitializeLibVLC() )
+        return false;
 
     m_player = libvlc_media_player_new(ms_libVLCInstance);
     if ( !m_player )
@@ -671,6 +817,20 @@ bool wxLibVLCMediaBackend::CreateControl(wxControl* ctrl, wxWindow* parent,
         wxLogError(_("Could not create a libVLC media player."));
         return false;
     }
+
+#ifdef __WINDOWS__
+    // The volume of libVLC's default audio output on Windows (mmdevice) is that
+    // of the whole application: setting it for one control would change it for
+    // all of them and for the application's other sounds too. DirectSound has
+    // a volume for each player, like the audio outputs on the other platforms.
+    // If its plugin was not deployed, the default one is used.
+    if ( libvlc_audio_output_set(m_player, "directsound") != 0 )
+        wxLogTrace(traceMaskCtrl, "libVLC has no DirectSound audio output, the volume is shared by the whole application.");
+#endif
+
+    // The notifications use it and may come, from libVLC's threads, as soon as
+    // they are attached, e.g. the one about the volume.
+    m_ctrl = wxStaticCast(ctrl, wxMediaCtrl);
 
     if ( !AttachLibVLCEvents() )
     {
@@ -685,19 +845,19 @@ bool wxLibVLCMediaBackend::CreateControl(wxControl* ctrl, wxWindow* parent,
     libvlc_video_set_key_input(m_player, 0);
 
     if ( !ctrl->wxControl::Create(parent, id, pos, size,
-                            (style & ~wxBORDER_MASK) | wxBORDER_NONE | wxCLIP_CHILDREN,
+                            (style & ~(wxBORDER_MASK | wxHSCROLL | wxVSCROLL))
+                                | wxBORDER_NONE | wxCLIP_CHILDREN,
                             validator, name) )
     {
         return false;
     }
 
-    m_ctrl = wxStaticCast(ctrl, wxMediaCtrl);
     m_ctrl->SetBackgroundColour(*wxBLACK);
 
 #if defined(__WXMSW__)
     libvlc_media_player_set_hwnd(m_player, m_ctrl->GetHandle());
 #elif defined(__WXGTK__)
-    // !!! never tested, probably wrong !!!
+    // tested with wxGTK 3 (GTK 3) on X11 (XWayland), never with wxGTK 2
 
 #ifndef __WXGTK3__
     // deprecated and without effect for native windows in GTK 3
@@ -707,7 +867,7 @@ bool wxLibVLCMediaBackend::CreateControl(wxControl* ctrl, wxWindow* parent,
     // The X window exists only once the widget is realized, and it changes if
     // the widget is realized again (e.g. reparented). Disconnected in our dtor.
     m_realizeHandler = g_signal_connect(m_ctrl->m_wxwindow, "realize",
-                                        G_CALLBACK(realize_callback), m_player);
+                                        G_CALLBACK(realize_callback), this);
     if ( gtk_widget_get_realized(m_ctrl->m_wxwindow) )
         SetPlayerXWindow(m_ctrl->m_wxwindow, m_player);
 #elif defined(__WXOSX__)
@@ -717,9 +877,10 @@ bool wxLibVLCMediaBackend::CreateControl(wxControl* ctrl, wxWindow* parent,
     // video view to it as a subview
     libvlc_media_player_set_nsobject(m_player, m_ctrl->GetHandle());
 #elif defined(__WXQT__)
-    // !!! never tested !!!
+    // tested with wxQt 6 on X11 (XWayland), never on Windows and macOS
 
-    // libVLC needs the platform's native window, winId() creates it if needed
+    // libVLC needs the platform's native window, winId() creates it if needed.
+    // Unlike with wxGTK, it stays the same when the control is reparented.
     QWidget* const widget = m_ctrl->GetHandle();
     const WId nativeWindow = widget->winId();
 
@@ -770,7 +931,7 @@ bool wxLibVLCMediaBackend::DoLoad(const wxString& source, bool sourceIsLocalPath
 
     if ( sourceIsLocalPath )
     {
-        media = libvlc_media_new_path(ms_libVLCInstance, source.ToUTF8());
+        media = libvlc_media_new_path(ms_libVLCInstance, GetPathForLibVLC(source).ToUTF8());
     }
     else
     {
@@ -980,7 +1141,14 @@ void wxLibVLCMediaBackend::PlaybackStarted()
 
     if ( m_pendingStartPosition >= 0 )
     {
-        const wxLongLong where = m_pendingStartPosition;
+        wxLongLong where = m_pendingStartPosition;
+
+        // libVLC 3 seeking to the very end (or past it) when the playback has
+        // just started plays from the start without a picture and never ends,
+        // just before the end it ends the playback as it should
+        const wxLongLong length = GetDuration();
+        if ( length > 0 && where >= length )
+            where = length - 1;
 
         m_pendingStartPosition = -1;
         ResetPositionInterpolation();
@@ -1006,8 +1174,7 @@ void wxLibVLCMediaBackend::ApplyPendingVolume()
     if ( !m_volumePending || m_inBlockingCall )
         return;
 
-    // libVLC keeps the volume when it recreates its audio output, so once it
-    // has been applied, it stays
+    // pending again once libVLC destroys the audio output
     if ( libvlc_audio_set_volume(m_player, wxRound(m_volume * 100)) == 0 )
     {
         m_volumePending = false;
@@ -1030,6 +1197,54 @@ void wxLibVLCMediaBackend::VideoOutputChanged()
     NotifyMovieSizeChanged();
 }
 
+#ifdef __WXGTK__
+// The control has its X window only once its widget is realized, which GTK does
+// when it is first shown, e.g. not on a notebook page not selected yet. Without
+// the window, libVLC would show the video in a top level window of its own.
+// The other ports have the native window since the control was created.
+bool wxLibVLCMediaBackend::EnsureXWindow()
+{
+    GtkWidget* const widget = m_ctrl->m_wxwindow;
+
+    if ( gtk_widget_get_realized(widget) )
+        return true;
+
+    // GTK can realize only widgets inside a top level window
+    if ( !gtk_widget_is_toplevel(gtk_widget_get_toplevel(widget)) )
+        return false;
+
+    // realizes the parents too, realize_callback() gives the window to libVLC
+    gtk_widget_realize(widget);
+    return gtk_widget_get_realized(widget) != FALSE;
+}
+
+// The control got its X window: the first one or, when it was reparented (e.g.
+// a floated wxAUI pane), a new one, the previous one was destroyed then.
+void wxLibVLCMediaBackend::XWindowRealized()
+{
+    SetPlayerXWindow(m_ctrl->m_wxwindow, m_player);
+
+    // libVLC uses the new window only for a new video output. If a video is
+    // being played, turn its track off and on again to get one.
+    if ( m_playRequested || !HasInput() )
+        return;
+
+    const int track = libvlc_video_get_track(m_player);
+    if ( track < 0 )
+        return; // no video
+
+    const wxLongLong position = GetPosition();
+
+    libvlc_video_set_track(m_player, -1);
+    libvlc_video_set_track(m_player, track);
+
+    // Otherwise the picture would appear only with the next key frame and, when
+    // paused, not at all.
+    if ( libvlc_media_player_is_seekable(m_player) )
+        SetPosition(position);
+}
+#endif // __WXGTK__
+
 bool wxLibVLCMediaBackend::Play()
 {
     wxCHECK(m_player, false);
@@ -1043,6 +1258,14 @@ bool wxLibVLCMediaBackend::Play()
         wxLogTrace(traceMaskCtrl, "Play() ignored, the media could not be loaded.");
         return false;
     }
+
+#ifdef __WXGTK__
+    if ( !EnsureXWindow() )
+    {
+        wxLogTrace(traceMaskCtrl, "Play() ignored, the control is not in a top level window.");
+        return false;
+    }
+#endif
 
     // Playing again needs a new input thread, but libVLC keeps the old one in
     // these states, e.g. when the application vetoed the stop at the end.
@@ -1352,8 +1575,10 @@ wxSize wxLibVLCMediaBackend::GetVideoSize() const
     const int result = libvlc_video_get_size(m_player, 0, &width, &height);
 
     // fails while there is no video (yet), e.g. for audio-only media
+    // One pixel of the video is one pixel of the screen with all ports, also
+    // with those where wxWidgets' sizes are in larger units on a high DPI display
     if ( result == 0 )
-        return wxSize(width, height);
+        return m_ctrl->FromPhys(wxSize(width, height));
 
     return wxSize();
 }
@@ -1443,8 +1668,30 @@ bool wxLibVLCMediaBackend::InitializeLibVLC()
     ms_libVLCInstance = libvlc_new(0, nullptr);
     if ( !ms_libVLCInstance )
     {
-        // CreateControl() tells the user
-        wxLogTrace(traceMaskCtrl, "libvlc_new() returned nullptr, could not create a libVLC instance.");
+        wxLogError(_("Could not initialize libVLC."));
+        return false;
+    }
+
+    // The name the system's audio mixer shows for the application's sound on
+    // Linux, "VLC media player" otherwise. The HTTP user agent stays libVLC's.
+    if ( wxTheApp )
+        libvlc_set_user_agent(ms_libVLCInstance, wxTheApp->GetAppDisplayName().ToUTF8(), nullptr);
+
+    // libvlc_new() succeeds also when libVLC finds none of its plugins, but
+    // then every media fails to load as if it were not valid. With the plugins,
+    // there is always an audio output or a video filter.
+    libvlc_audio_output_t* outputs = libvlc_audio_output_list_get(ms_libVLCInstance);
+    libvlc_module_description_t* filters = outputs ? nullptr : libvlc_video_filter_list_get(ms_libVLCInstance);
+    const bool hasPlugins = outputs || filters;
+    if ( outputs )
+        libvlc_audio_output_list_release(outputs);
+    if ( filters )
+        libvlc_module_description_list_release(filters);
+    if ( !hasPlugins )
+    {
+        libvlc_release(ms_libVLCInstance);
+        ms_libVLCInstance = nullptr;
+        wxLogError(_("libVLC found none of its plugins, check that they are installed with it."));
         return false;
     }
 
